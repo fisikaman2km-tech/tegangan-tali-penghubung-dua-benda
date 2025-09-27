@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>WebAR — Tegangan Tali Dua Benda (Markerless)</title>
+  <style>
+    html,body{height:100%;margin:0;overflow:hidden;background:#000}
+    #ui{position:fixed;left:10px;top:10px;z-index:20;color:#fff;font-family:sans-serif;background:rgba(0,0,0,0.5);padding:10px;border-radius:8px;max-width:380px}
+    #ui input{width:80px;margin:4px}
+    #ui button{margin:6px}
+    #enter-ar{position:fixed;right:10px;top:10px;z-index:20}
+    #hint{position:fixed;left:50%;bottom:10px;transform:translateX(-50%);color:#fff;background:rgba(0,0,0,0.5);padding:6px;border-radius:6px}
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div><strong>Simulasi Tegangan Tali — 2 Benda pada Bidang Datar</strong></div>
+    <div style="margin-top:6px">Massa m1 (kg): <input id="m1" type="number" value="1.0" step="0.1"></div>
+    <div>Massa m2 (kg): <input id="m2" type="number" value="1.5" step="0.1"></div>
+    <div>Gaya tarik F (N): <input id="F" type="number" value="10" step="1"></div>
+    <div>Koef. gesek μk: <input id="mu" type="number" value="0.1" step="0.01" min="0"></div>
+    <div style="margin-top:6px"><button id="start">Mulai</button><button id="pause">Jeda</button><button id="reset">Reset</button></div>
+    <div style="margin-top:6px">Percepatan sistem (a): <span id="aVal">0</span> m/s²</div>
+    <div>Tegangan tali (T): <span id="TVal">0</span> N</div>
+    <div style="font-size:12px;margin-top:6px">Rumus (kinetik sederhana): a = (F - μ·g·(m1+m2))/(m1+m2); T = m1·a + μ·m1·g</div>
+  </div>
+  <button id="enter-ar">Masukkan AR (place)</button>
+  <div id="hint">Arahkan kamera ke permukaan datar, lalu tekan "Masukkan AR"</div>
+
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script>
+    // WebXR markerless + simple 1D physics for two blocks on flat surface connected by rope
+    let renderer, scene, camera;
+    let container = new THREE.Group();
+    let hitTestSource = null; let xrRefSpace = null; let placed=false;
+
+    // objects
+    let block1, block2, rope;
+    const blockSize = {x:0.12,y:0.06,z:0.08};
+
+    // state
+    let m1=1.0, m2=1.5, F=10, mu=0.1;
+    const g = 9.81;
+    let a_system = 0; // m/s^2
+    let T_tension = 0; // N
+
+    // simulation positions along x axis (in world local container coords)
+    let x1 = -0.18, x2 = 0.18; // initial separation
+    let v1=0, v2=0;
+    let running=false;
+
+    function initThree(){
+      renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.xr.enabled = true;
+      document.body.appendChild(renderer.domElement);
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.01, 20);
+
+      const hemi = new THREE.HemisphereLight(0xffffff,0x444444,1.0);
+      scene.add(hemi);
+
+      // floor helper (invisible until placed)
+      const floorGeo = new THREE.PlaneGeometry(1,1);
+      const floorMat = new THREE.MeshBasicMaterial({visible:false});
+      const floor = new THREE.Mesh(floorGeo, floorMat);
+      floor.rotation.x = -Math.PI/2;
+      container.add(floor);
+
+      // blocks
+      const mat1 = new THREE.MeshStandardMaterial({color:0x2aa3ff, metalness:0.2, roughness:0.6});
+      const mat2 = new THREE.MeshStandardMaterial({color:0xff6b6b, metalness:0.2, roughness:0.6});
+      const geo = new THREE.BoxGeometry(blockSize.x, blockSize.y, blockSize.z);
+      block1 = new THREE.Mesh(geo, mat1);
+      block2 = new THREE.Mesh(geo, mat2);
+      block1.position.set(x1, blockSize.y/2, 0);
+      block2.position.set(x2, blockSize.y/2, 0);
+      container.add(block1); container.add(block2);
+
+      // rope as line
+      const ropeMat = new THREE.LineBasicMaterial({color:0xffffff, linewidth:2});
+      const ropeGeo = new THREE.BufferGeometry();
+      const ropePos = new Float32Array([x1, blockSize.y/2, 0, x2, blockSize.y/2, 0]);
+      ropeGeo.setAttribute('position', new THREE.BufferAttribute(ropePos,3));
+      rope = new THREE.Line(ropeGeo, ropeMat);
+      container.add(rope);
+
+      scene.add(container);
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    function onWindowResize(){
+      camera.aspect = window.innerWidth/window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function computePhysicsValues(){
+      m1 = parseFloat(document.getElementById('m1').value) || m1;
+      m2 = parseFloat(document.getElementById('m2').value) || m2;
+      F = parseFloat(document.getElementById('F').value) || F;
+      mu = parseFloat(document.getElementById('mu').value) || mu;
+      const totalFriction = mu * g * (m1 + m2);
+      const net = F - totalFriction;
+      a_system = net / (m1 + m2);
+      // if net negative (force insufficient to overcome friction), set a=0 and T equals static friction threshold (approx)
+      if(a_system <= 0){
+        a_system = 0;
+        // tension will be whatever required up to max static; for simplicity set T = max static on m1 (mu*m1*g) or F whichever smaller
+        T_tension = Math.min(F, mu * m1 * g);
+      }else{
+        // T = m1*a + friction_on_m1
+        const friction1 = mu * m1 * g;
+        T_tension = m1 * a_system + friction1;
+      }
+      document.getElementById('aVal').innerText = a_system.toFixed(3);
+      document.getElementById('TVal').innerText = T_tension.toFixed(3);
+    }
+
+    // animate motion in 1D (x axis) using semi-implicit Euler
+    let lastTime = null;
+    function stepSim(timestamp){
+      if(!lastTime) lastTime = timestamp;
+      const dt = Math.min(0.05, (timestamp - lastTime)/1000);
+      lastTime = timestamp;
+
+      if(running){
+        computePhysicsValues();
+        // update velocities and positions
+        // both blocks accelerate equally a_system to the right (force on block2 pulls block1 via rope)
+        v1 += a_system * dt;
+        v2 += a_system * dt;
+        x1 += v1 * dt;
+        x2 += v2 * dt;
+
+        // simple boundary: limit separation so rope doesn't stretch too much -> maintain constraint approx
+        const desiredSep = 0.36; // nominal separation
+        const currentSep = x2 - x1;
+        const sepError = currentSep - desiredSep;
+        // correct gently
+        x1 += sepError * 0.5 * 0.5 * dt; x2 -= sepError * 0.5 * 0.5 * dt;
+
+        // update meshes
+        block1.position.x = x1;
+        block2.position.x = x2;
+        const posAttr = rope.geometry.attributes.position.array;
+        posAttr[0] = x1; posAttr[3] = x2;
+        rope.geometry.attributes.position.needsUpdate = true;
+
+        // color rope based on tension magnitude
+        const tNorm = Math.min(1, T_tension / (Math.max(1,(m1+m2))*50));
+        const r = Math.round(255 * tNorm); const gcol = Math.round(255 * (1 - tNorm));
+        rope.material.color.setRGB(r/255, gcol/255, 0);
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    // XR entry
+    document.addEventListener('DOMContentLoaded', ()=>{
+      initThree();
+
+      document.getElementById('start').addEventListener('click', ()=>{ running=true; lastTime=null; });
+      document.getElementById('pause').addEventListener('click', ()=>{ running=false; });
+      document.getElementById('reset').addEventListener('click', ()=>{
+        running=false; x1 = -0.18; x2 = 0.18; v1=0; v2=0;
+        block1.position.x = x1; block2.position.x = x2;
+        const posAttr = rope.geometry.attributes.position.array; posAttr[0]=x1; posAttr[3]=x2; rope.geometry.attributes.position.needsUpdate=true;
+        computePhysicsValues();
+      });
+
+      // update physics values when inputs change
+      ['m1','m2','F','mu'].forEach(id=>document.getElementById(id).addEventListener('change', computePhysicsValues));
+      computePhysicsValues();
+
+      const enterBtn = document.getElementById('enter-ar');
+      enterBtn.addEventListener('click', async ()=>{
+        if(navigator.xr){
+          try{
+            const session = await navigator.xr.requestSession('immersive-ar', {requiredFeatures:['hit-test','local-floor']});
+            renderer.xr.setSession(session);
+            session.addEventListener('end', ()=>{ hitTestSource=null; placed=false; document.getElementById('hint').style.display='block'; });
+            xrRefSpace = await session.requestReferenceSpace('local-floor');
+            const viewerSpace = await session.requestReferenceSpace('viewer');
+            hitTestSource = await session.requestHitTestSource({space:viewerSpace});
+            renderer.setAnimationLoop((time,frame)=>{
+              // placement on first hit
+              if(frame && hitTestSource && xrRefSpace && !placed){
+                const hits = frame.getHitTestResults(hitTestSource);
+                if(hits.length>0){
+                  const hit = hits[0];
+                  const pose = hit.getPose(xrRefSpace);
+                  container.position.set(pose.transform.position.x, pose.transform.position.y + 0.02, pose.transform.position.z);
+                  container.quaternion.set(pose.transform.orientation.x, pose.transform.orientation.y, pose.transform.orientation.z, pose.transform.orientation.w);
+                  placed = true; document.getElementById('hint').style.display='none';
+                }
+              }
+              stepSim(time);
+            });
+          }catch(err){ alert('Gagal memulai sesi AR: '+err.message); }
+        }else{ alert('Browser tidak mendukung WebXR. Gunakan Chrome Android terbaru.'); }
+      });
+    });
+  </script>
+</body>
+</html>
